@@ -3,3 +3,10 @@ __pycache__/
 *.py[cod]
 data/documents/
 data/library_index.json
+.venv/
+__pycache__/
+*.py[cod]
+.env
+.streamlit/secrets.toml
+chroma_db/
+data/documents/

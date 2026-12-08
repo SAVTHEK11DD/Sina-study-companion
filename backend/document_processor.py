@@ -1,39 +1,125 @@
-"""PDF extraction and page-aware text chunking."""
 
-from __future__ import annotations
+"""PDF ingestion pipeline for Sina  Study Companion."""
 
-from dataclasses import dataclass
 from pathlib import Path
-import re
 
+import chromadb
+from llama_index.core import Document
 from pypdf import PdfReader
+from llama_index.core import SimpleDirectoryReader, VectorStoreIndex, StorageContext
+from llama_index.core.node_parser import SentenceSplitter
+from llama_index.vector_stores.chroma import ChromaVectorStore
+
+from backend.config import (
+    DOCUMENTS_DIR,
+    CHROMA_DIR,
+    configure_llamaindex,
+)
 
 
-@dataclass
-class TextChunk:
-    text: str
-    page: int
+def get_vector_store():
+    """Connect to the persistent ChromaDB collection."""
+
+    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+
+    collection = client.get_or_create_collection(
+        name="astu_study_materials"
+    )
+
+    return ChromaVectorStore(chroma_collection=collection)
 
 
-def extract_pdf_chunks(pdf_path: Path, chunk_size: int = 1_200, overlap: int = 180) -> list[TextChunk]:
-    """Extract readable text and divide it into overlapping, page-cited chunks."""
-    reader = PdfReader(str(pdf_path))
-    chunks: list[TextChunk] = []
-    for page_number, page in enumerate(reader.pages, start=1):
-        text = re.sub(r"\s+", " ", page.extract_text() or "").strip()
-        if not text:
-            continue
-        start = 0
-        while start < len(text):
-            end = min(start + chunk_size, len(text))
-            if end < len(text):
-                sentence_break = text.rfind(". ", start, end)
-                if sentence_break > start + (chunk_size // 2):
-                    end = sentence_break + 1
-            chunk = text[start:end].strip()
-            if chunk:
-                chunks.append(TextChunk(text=chunk, page=page_number))
-            if end >= len(text):
-                break
-            start = max(end - overlap, start + 1)
-    return chunks
+def load_documents():
+    """Extract readable text from PDFs using PyPDF."""
+
+    pdf_files = list(Path(DOCUMENTS_DIR).rglob("*.pdf"))
+
+    if not pdf_files:
+        raise FileNotFoundError(
+            f"No PDF files found in {DOCUMENTS_DIR}"
+        )
+
+    documents = []
+
+    for pdf_file in pdf_files:
+        print(f"Reading: {pdf_file.name}")
+
+        reader = PdfReader(str(pdf_file))
+
+        for page_number, page in enumerate(reader.pages, start=1):
+            text = page.extract_text() or ""
+
+            if not text.strip():
+                continue
+
+            documents.append(
+                Document(
+                    text=text,
+                    metadata={
+                        "file_name": pdf_file.name,
+                        "page_label": str(page_number),
+                    },
+                )
+            )
+
+    if not documents:
+        raise ValueError("No readable text could be extracted from the PDFs.")
+
+    print(f"Successfully extracted {len(documents)} pages.")
+
+    return documents
+
+
+def ingest_documents():
+    """Load, chunk, embed, and store documents in ChromaDB."""
+
+    configure_llamaindex()
+
+    documents = load_documents()
+
+    splitter = SentenceSplitter(
+        chunk_size=350,
+        chunk_overlap=50,
+    )
+
+    reset_collection()
+
+    vector_store = get_vector_store()
+
+    storage_context = StorageContext.from_defaults(
+        vector_store=vector_store
+    )
+
+    index = VectorStoreIndex.from_documents(
+        documents,
+        storage_context=storage_context,
+        transformations=[splitter],
+        show_progress=True,
+    )
+
+    return index
+def reset_collection():
+    """Delete the old collection so it can be rebuilt."""
+
+    client = chromadb.PersistentClient(path=str(CHROMA_DIR))
+
+    try:
+        client.delete_collection("astu_study_materials")
+        print("Old collection deleted.")
+    except Exception:
+        print("No existing collection to delete.")
+
+
+if __name__ == "__main__":
+    print("Starting ingestion...")
+
+    try:
+        print("Configuring Gemini...")
+        index = ingest_documents()
+
+        print("Ingestion function returned successfully!")
+        print("Document ingestion completed successfully!")
+
+    except Exception as error:
+        print(f"Ingestion failed: {error}")
+        raise

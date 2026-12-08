@@ -1,165 +1,137 @@
-"""Local document index and Gemini-grounded answering for Sina."""
 
-from __future__ import annotations
+"""RAG engine for ASTU Study Companion."""
 
-import hashlib
-import json
-import math
-from pathlib import Path
-import shutil
-from typing import Any
+import chromadb
 
-from google import genai
-from google.genai import types
+from llama_index.core import VectorStoreIndex
+from llama_index.core.memory import ChatMemoryBuffer
+from llama_index.vector_stores.chroma import ChromaVectorStore
 
 from backend.config import (
-    DOCUMENTS_DIR,
-    EMBEDDING_MODEL,
-    GEMINI_API_KEY,
-    GEMINI_MODEL,
-    INDEX_FILE,
+    CHROMA_DIR,
+    configure_llamaindex,
 )
-from backend.document_processor import extract_pdf_chunks
 
 
-class RagError(RuntimeError):
-    """A user-facing error raised by the retrieval pipeline."""
+COLLECTION_NAME = "astu_study_materials"
 
 
-def is_configured() -> bool:
-    return bool(GEMINI_API_KEY)
+def get_index():
+    """Connect to the existing ChromaDB collection."""
 
-
-def _client() -> genai.Client:
-    if not is_configured():
-        raise RagError("Add GEMINI_API_KEY to .env, then restart Streamlit.")
-    return genai.Client(api_key=GEMINI_API_KEY)
-
-
-def _load_index() -> dict[str, Any]:
-    if not INDEX_FILE.exists():
-        return {"documents": []}
-    try:
-        return json.loads(INDEX_FILE.read_text(encoding="utf-8"))
-    except json.JSONDecodeError:
-        return {"documents": []}
-
-
-def _save_index(index: dict[str, Any]) -> None:
-    INDEX_FILE.parent.mkdir(parents=True, exist_ok=True)
-    INDEX_FILE.write_text(json.dumps(index, ensure_ascii=False), encoding="utf-8")
-
-
-def list_documents() -> list[dict[str, Any]]:
-    return _load_index()["documents"]
-
-
-def _embed(texts: list[str], task_type: str) -> list[list[float]]:
-    client = _client()
-    response = client.models.embed_content(
-        model=EMBEDDING_MODEL,
-        contents=texts,
-        config=types.EmbedContentConfig(task_type=task_type),
+    client = chromadb.PersistentClient(
+        path=str(CHROMA_DIR)
     )
-    return [embedding.values for embedding in response.embeddings]
+
+    collection = client.get_or_create_collection(
+        name=COLLECTION_NAME
+    )
+
+    if collection.count() == 0:
+        raise ValueError(
+            "No documents found in the knowledge base. "
+            "Please ingest documents first."
+        )
+
+    vector_store = ChromaVectorStore(
+        chroma_collection=collection
+    )
+
+    index = VectorStoreIndex.from_vector_store(
+        vector_store=vector_store
+    )
+
+    return index
+
+def create_chat_engine(top_k=4):
+    """Create a conversational RAG engine."""
+
+    configure_llamaindex()
+
+    index = get_index()
+
+    memory = ChatMemoryBuffer.from_defaults(
+        token_limit=3000
+    )
+
+    chat_engine = index.as_chat_engine(
+        chat_mode="context",
+        memory=memory,
+        similarity_top_k=top_k,
+    )
+
+    return chat_engine
 
 
-def ingest_pdf(uploaded_file: Any) -> dict[str, Any]:
-    """Save, extract, embed, and persist an uploaded PDF document."""
-    content = uploaded_file.getvalue()
-    digest = hashlib.sha256(content).hexdigest()
-    index = _load_index()
-    existing = next((doc for doc in index["documents"] if doc["id"] == digest), None)
-    if existing:
-        return existing
+def create_query_engine(top_k=4):
+    """Create a query engine for document retrieval and generation."""
 
-    DOCUMENTS_DIR.mkdir(parents=True, exist_ok=True)
-    filename = Path(uploaded_file.name).name
-    saved_path = DOCUMENTS_DIR / f"{digest[:12]}_{filename}"
-    saved_path.write_bytes(content)
-    try:
-        text_chunks = extract_pdf_chunks(saved_path)
-        if not text_chunks:
-            raise RagError("No selectable text was found in this PDF. Use a text-based PDF or add OCR first.")
-        vectors = _embed([chunk.text for chunk in text_chunks], "RETRIEVAL_DOCUMENT")
-    except Exception as error:
-        saved_path.unlink(missing_ok=True)
-        if isinstance(error, RagError):
-            raise
-        raise RagError(f"Could not index {filename}: {error}") from error
+    configure_llamaindex()
 
-    document = {
-        "id": digest,
-        "name": filename,
-        "path": saved_path.name,
-        "pages": max(chunk.page for chunk in text_chunks),
-        "chunks": [
-            {"text": chunk.text, "page": chunk.page, "embedding": vector}
-            for chunk, vector in zip(text_chunks, vectors)
-        ],
+    index = get_index()
+
+    query_engine = index.as_query_engine(
+        similarity_top_k=top_k,
+        response_mode="compact",
+    )
+
+    return query_engine
+
+
+def ask_question(question, top_k=4):
+    """Ask a question using the indexed study materials."""
+
+    if not question or not question.strip():
+        raise ValueError("Please enter a question.")
+
+    query_engine = create_query_engine(top_k=top_k)
+
+    response = query_engine.query(question)
+
+    sources = []
+
+    for source in response.source_nodes:
+        metadata = source.node.metadata
+
+        sources.append({
+            "file_name": metadata.get("file_name", "Unknown"),
+            "page_label": metadata.get("page_label", "Unknown"),
+            "score": source.score,
+            "text": source.node.get_content()[:500],
+        })
+
+    return {
+        "answer": str(response),
+        "sources": sources,
     }
-    index["documents"].append(document)
-    _save_index(index)
-    return document
 
 
-def delete_document(document_id: str) -> None:
-    index = _load_index()
-    remaining = []
-    for document in index["documents"]:
-        if document["id"] == document_id:
-            (DOCUMENTS_DIR / document["path"]).unlink(missing_ok=True)
-        else:
-            remaining.append(document)
-    index["documents"] = remaining
-    _save_index(index)
+if __name__ == "__main__":
 
+    print("Initializing Sina...")
 
-def _cosine(left: list[float], right: list[float]) -> float:
-    dot = sum(a * b for a, b in zip(left, right))
-    left_norm = math.sqrt(sum(a * a for a in left))
-    right_norm = math.sqrt(sum(b * b for b in right))
-    return dot / (left_norm * right_norm) if left_norm and right_norm else 0.0
-
-
-def retrieve(question: str, limit: int = 5) -> list[dict[str, Any]]:
-    query_vector = _embed([question], "RETRIEVAL_QUERY")[0]
-    matches = []
-    for document in list_documents():
-        for chunk in document["chunks"]:
-            matches.append({
-                "name": document["name"],
-                "page": chunk["page"],
-                "text": chunk["text"],
-                "score": _cosine(query_vector, chunk["embedding"]),
-            })
-    return sorted(matches, key=lambda match: match["score"], reverse=True)[:limit]
-
-
-def answer_question(question: str) -> tuple[str, list[dict[str, Any]]]:
-    """Answer only from retrieved course material and return citation metadata."""
-    if not list_documents():
-        raise RagError("Upload and index at least one PDF before asking Sina a question.")
-    matches = retrieve(question)
-    context = "\n\n".join(
-        f"SOURCE: {match['name']} | PAGE: {match['page']}\n{match['text']}"
-        for match in matches
-    )
-    prompt = f"""You are Sina, a precise academic study companion.
-Answer the student's question using only the supplied course-material excerpts.
-If the excerpts do not support an answer, say so clearly. Do not invent facts.
-Use concise academic prose. Where useful, cite sources inline as [filename, p. N].
-
-STUDENT QUESTION:
-{question}
-
-COURSE-MATERIAL EXCERPTS:
-{context}
-"""
     try:
-        response = _client().models.generate_content(model=GEMINI_MODEL, contents=prompt)
-        answer = (response.text or "I could not produce an answer from the retrieved material.").strip()
+        chat_engine = create_chat_engine()
+
+        print("\nSina is ready!")
+        print("Type 'exit' to end the conversation.")
+
+        while True:
+
+            question = input("\nYou: ")
+
+            if question.lower().strip() in ["exit", "quit"]:
+                print("Ending conversation...")
+                break
+
+            if not question.strip():
+                continue
+
+            response = chat_engine.chat(question)
+
+            print("\nSina:")
+            print(response)
+
     except Exception as error:
-        raise RagError(f"Gemini could not answer this question: {error}") from error
-    sources = [{"name": match["name"], "page": match["page"]} for match in matches]
-    return answer, sources
+        print(f"\nSina encountered an error: {error}")
+        raise
